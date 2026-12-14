@@ -79,10 +79,7 @@ def load_llm():
     return AnyModelClient()
 
 
-def fetch_questions(days: int) -> List[Dict[str, Any]]:
-    """Читает журнал вопросов с хостинга 2kad.ru."""
-    env = load_env(HOSTING_ENV)
-    base = (env.get("WP_BASE_URL") or "https://2kad.ru").rstrip("/")
+def _wp_auth(env: Dict[str, str]) -> str:
     user = env.get("WP_USER") or ""
     password = env.get("WP_APP_PASSWORD") or ""
     if not user or not password:
@@ -90,37 +87,173 @@ def fetch_questions(days: int) -> List[Dict[str, Any]]:
             "Нет учётных данных WordPress в "
             f"{HOSTING_ENV} (WP_USER / WP_APP_PASSWORD)"
         )
+    return "Basic " + base64.b64encode(
+        f"{user}:{password}".encode("utf-8")).decode("ascii")
 
-    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
-    url = (
-        f"{base}/wp-json/skp-ai/v1/questions"
-        f"?since={urllib.parse.quote(since)}&limit=2000"
-    )
-    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+
+def _wp_get(url: str, auth: str) -> Any:
     req = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Basic {token}",
+            "Authorization": auth,
             "User-Agent": "2kad-weekly-report/1.0",
         },
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data.get("items") or []
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _msk_dt(utc_value: str) -> str:
+    """'2026-12-08 03:12:00' (UTC из MySQL) → ISO с московским смещением."""
+    text = (utc_value or "").strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.strptime(text[:len(fmt) + 6], fmt).replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        return dt.astimezone(timezone(timedelta(hours=3))).isoformat()
+    return text
+
+
+def fetch_questions(days: int) -> List[Dict[str, Any]]:
+    """Читает журнал вопросов с хостинга 2kad.ru.
+
+    Два внутренних источника (оба читаются под администратором):
+    1) НОВЫЙ журнал — mu-plugin `2kad-marketing`: `/wp-json/k2-marketing/v1/events`
+       с параметром `day`. События `service=assistant` — это новый чат на
+       странице 2kad.ru (он ходит в WP через `/wp-json/k2/v1/chat`).
+    2) СТАРЫЙ журнал — `/wp-json/skp-ai/v1/questions`: история до переезда
+       на новый чат (старый iframe с ассистентом убран из вёрстки).
+    """
+    env = load_env(HOSTING_ENV)
+    base = (env.get("WP_BASE_URL") or "https://2kad.ru").rstrip("/")
+    auth = _wp_auth(env)
+
+    rows: List[Dict[str, Any]] = []
+
+    # 1) новый журнал — по дням (endpoint считает границы по Москве)
+    today = datetime.now(timezone(timedelta(hours=3))).date()
+    new_rows: List[Dict[str, Any]] = []
+    for back in range(days):
+        day = (today - timedelta(days=back)).isoformat()
+        try:
+            data = _wp_get(
+                f"{base}/wp-json/k2-marketing/v1/events?day={day}", auth)
+        except Exception:
+            continue
+        for ev in (data.get("events") or []):
+            if ev.get("service") not in ("assistant", "assistant_legacy"):
+                continue
+            new_rows.append({
+                "ts": _msk_dt(ev.get("created_utc") or ""),
+                "q": ev.get("question") or "",
+                "sid": ev.get("session_id") or "",
+                "mode": "",
+                "page": ev.get("page") or "",
+                "answer": ev.get("answer") or "",
+                "status": int(ev.get("status") or 200),
+                "source": "новый чат",
+                "visitor": ev.get("visitor") or "",
+            })
+
+    # Технические проверки внедрения — не клиентский спрос. Отсекаем всю
+    # сессию такого посетителя (так же считает и mu-plugin 2kad-marketing).
+    qa_prefix = "Техническая проверка настройки аналитики 2КАД."
+    qa_visitors = {
+        r["visitor"] for r in new_rows
+        if r["visitor"] and (r["q"] or "").startswith(qa_prefix)
+    }
+    if qa_visitors:
+        new_rows = [r for r in new_rows if r["visitor"] not in qa_visitors]
+    rows.extend(new_rows)
+
+    # 2) старый журнал — общая выгрузка с границей по дате
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    try:
+        data = _wp_get(
+            f"{base}/wp-json/skp-ai/v1/questions"
+            f"?since={urllib.parse.quote(since)}&limit=2000",
+            auth,
+        )
+        for row in (data.get("items") or []):
+            rows.append({
+                "ts": row.get("ts") or "",
+                "q": row.get("q") or "",
+                "sid": row.get("sid") or "",
+                "mode": row.get("mode") or "",
+                "page": row.get("page") or "",
+                "answer": "",
+                "status": 200,
+                "source": "старый чат",
+                "visitor": "",
+            })
+    except Exception:
+        pass
+
+    # Дедупликация: один и тот же вопрос может попасть в оба журнала
+    seen = set()
+    unique: List[Dict[str, Any]] = []
+    for row in rows:
+        key = ((row.get("ts") or "")[:10], norm(row.get("q") or "")[:80])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(row)
+    unique.sort(key=lambda r: (r.get("ts") or ""))
+    return unique
 
 
 def norm(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
 
 
+# Ответ, который ассистент не смог подготовить (та же проверка, что в
+# mu-plugin 2kad-marketing: такой ответ = не закрытый вопрос).
+FAILED_ANSWER_RE = re.compile(
+    r"не удалось (?:подготовить|сформировать|выбрать)|поиск и анализ не завершены",
+    re.IGNORECASE,
+)
+
+
 def is_gap(row: Dict[str, Any]) -> bool:
-    """Вопрос, на который не нашлось материала 2КАД."""
+    """Вопрос, на который не нашлось материала 2КАД.
+
+    Два признака пробела:
+    - в новом журнале — ответ не получен (HTTP-статус >= 400) либо ответ
+      не содержательный («не удалось подготовить…»);
+    - в старом журнале — режим ответа не в списке закрытых.
+    """
+    status = row.get("status")
+    if isinstance(status, int) and status >= 400:
+        return True
+    if row.get("source") == "новый чат":
+        answer = row.get("answer") or ""
+        if not answer.strip():
+            return True
+        return bool(FAILED_ANSWER_RE.search(answer))
     mode = (row.get("mode") or "").strip()
     if mode in ANSWERED_MODES:
         return False
     # Пустой режим = метаданные ответа не пришли — тоже считаем пробелом,
     # но слабее: такие вопросы группируются отдельно в «нет данных».
     return True
+
+
+def gap_reason(row: Dict[str, Any]) -> str:
+    """Почему вопрос попал в пробелы."""
+    status = row.get("status")
+    if isinstance(status, int) and status >= 400:
+        return f"ошибка {status}"
+    if row.get("source") == "новый чат":
+        answer = (row.get("answer") or "").strip()
+        if not answer:
+            return "ответ не получен"
+        return "ответ не сформирован"
+    mode = (row.get("mode") or "").strip()
+    if not mode:
+        return "нет данных о режиме"
+    return f"режим `{mode}`"
 
 
 def shorten(text: str, limit: int = 110) -> str:
@@ -202,18 +335,26 @@ def theme_of(text: str) -> str:
 def group_questions(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Раскладывает вопросы по темам, отделяя пробелы."""
     themes: Dict[str, List[str]] = {}
-    gaps: List[str] = []
+    gaps: List[Dict[str, str]] = []
     modes = Counter()
+    statuses = Counter()
+    sources = Counter()
     unanswered_no_mode = 0
 
     for row in rows:
         q = norm(row.get("q") or "")
         if not q:
             continue
+        # Битая кодировка клиента («?????: ???????») — это не вопрос.
+        if not re.search(r"[A-Za-zА-Яа-яЁё]", q):
+            continue
         mode = (row.get("mode") or "").strip()
-        modes[mode or "нет данных"] += 1
+        sources[row.get("source") or "—"] += 1
+        statuses[str(row.get("status") or 200)] += 1
+        if mode:
+            modes[mode] += 1
         if is_gap(row):
-            gaps.append(q)
+            gaps.append({"q": q, "reason": gap_reason(row)})
             if not mode:
                 unanswered_no_mode += 1
             continue
@@ -223,6 +364,8 @@ def group_questions(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "themes": themes,
         "gaps": gaps,
         "modes": dict(modes),
+        "statuses": dict(statuses),
+        "sources": dict(sources),
         "gaps_without_mode": unanswered_no_mode,
     }
 
@@ -239,7 +382,9 @@ REPORT_PROMPT = """\
 ЗАКРЫТЫЕ ТЕМЫ (на них ассистент ответил, материалы 2КАД есть):
 {closed}
 
-ПРОБЕЛЫ (вопросы без найденного материала — их стоит закрыть):
+ПРОБЕЛЫ (вопросы без найденного материала — их стоит закрыть). В скобках —
+причина: «ошибка 502» = ассистент был недоступен, «нет данных о режиме» =
+вопрос без найденного материала:
 {gaps}
 
 РЕЖИСТР ОТВЕТА: blog, article — статья для блога 2kad.ru; service — сервис
@@ -331,10 +476,10 @@ def build_report(days: int, rows: List[Dict[str, Any]],
     lines.append("## Пробелы в базе знаний")
     lines.append("")
     if gaps:
-        lines.append("Вопросы, на которые ассистент не нашёл материала 2КАД:")
+        lines.append("Вопросы, на которые ассистент не дал ответа по материалам 2КАД:")
         lines.append("")
-        for q in gaps[:25]:
-            lines.append(f"- {shorten(q, 150)}")
+        for g in gaps[:25]:
+            lines.append(f"- {shorten(g['q'], 150)} — {g['reason']}")
         if len(gaps) > 25:
             lines.append(f"- …ещё {len(gaps) - 25}")
     else:
@@ -384,8 +529,19 @@ def build_report(days: int, rows: List[Dict[str, Any]],
 
     lines.append("## Режимы ответов")
     lines.append("")
-    for mode, cnt in sorted(grouped["modes"].items(), key=lambda kv: -kv[1]):
-        lines.append(f"- `{mode}` — {cnt}")
+    if grouped["modes"]:
+        for mode, cnt in sorted(grouped["modes"].items(), key=lambda kv: -kv[1]):
+            lines.append(f"- `{mode}` — {cnt}")
+    else:
+        lines.append("- режимы не фиксировались (ответы без метаданных)")
+    lines.append("")
+
+    lines.append("## Источники и статусы")
+    lines.append("")
+    for src, cnt in sorted(grouped["sources"].items(), key=lambda kv: -kv[1]):
+        lines.append(f"- {src} — {cnt}")
+    for st, cnt in sorted(grouped["statuses"].items(), key=lambda kv: -int(kv[0])):
+        lines.append(f"- HTTP-статус {st} — {cnt}")
     lines.append("")
 
     return "\n".join(lines)
@@ -421,8 +577,8 @@ def build_summary(days: int, rows: List[Dict[str, Any]],
         parts.extend(f"- {s}" for s in services)
         parts.append("")
     if gaps:
-        parts.append(f"Пробелы (пример): " + "; ".join(
-            shorten(g, 70) for g in gaps[:3]))
+        parts.append("Пробелы (пример): " + "; ".join(
+            shorten(g["q"], 70) for g in gaps[:3]))
         parts.append("")
     parts.append(f"Полный отчёт: {report_path}")
     return "\n".join(parts)
@@ -438,13 +594,17 @@ async def run(args) -> int:
     print(f"  записей: {len(rows)}", flush=True)
 
     grouped = group_questions(rows)
+    for src, cnt in sorted(grouped["sources"].items(), key=lambda kv: -kv[1]):
+        print(f"  {src}: {cnt}", flush=True)
 
     closed_txt = "\n".join(
         f"- [{theme}] {shorten(q, 120)}"
         for theme, items in grouped["themes"].items()
         for q in items[:25]
     ) or "(нет)"
-    gaps_txt = "\n".join(f"- {shorten(q, 120)}" for q in grouped["gaps"][:40]) or "(нет)"
+    gaps_txt = "\n".join(
+        f"- {shorten(g['q'], 120)} ({g['reason']})" for g in grouped["gaps"][:40]
+    ) or "(нет)"
 
     ideas: Dict[str, Any] = {"articles": [], "services": []}
     try:
